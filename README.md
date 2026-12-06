@@ -13,7 +13,7 @@ Este projeto apresenta uma solução completa de controle de acesso físico base
 * **Limiar de Distância Qui-Quadrado (Threshold)**: Calibrado em `65.0` (distâncias inferiores indicam correspondência biométrica positiva).
 * **FAR (False Acceptance Rate - Taxa de Falsa Aceitação)**: ~1,8% (calibrada no modelo).
 * **FRR (False Rejection Rate - Taxa de Falsa Rejeição)**: ~4,3% (calibrada no modelo).
-* **Resolução de Captura**: VGA (640×480 px), balanceada para precisão dos classificadores e vazão de rede.
+* **Resolução de Captura**: SVGA (800×600 px), com PSRAM para preservar detalhes faciais sem exigir resolução UXGA.
 
 ---
 
@@ -25,7 +25,7 @@ A solução divide-se em três camadas interdependentes:
 
 
 1. **Camada de Captura (Edge - ESP32-CAM)**:
-   - Módulo com sensor OV2640 calibrado (resolução VGA 640×480, ganho balanceado, algoritmo AEC2 e supressão de ruído térmico/pixels defeituosos);
+   - Módulo com sensor OV2640 calibrado (resolução SVGA 800×600, JPEG de alta qualidade, exposição automática e supressão de ruído térmico/pixels defeituosos);
    - Transmissão contínua do fluxo de vídeo MJPEG via `HTTP GET /stream` ou envio de quadros sob demanda via `HTTP POST multipart/form-data (/reconhecer)`.
 
 2. **Camada de Processamento & Persistência (Backend - Python/Flask)**:
@@ -135,6 +135,7 @@ Execute o script unificado para subir ambos os serviços simultaneamente:
 ```bat
 .\iniciar_sistema.bat
 ```
+O script solicita o IP/URL exibido no Monitor Serial do Arduino IDE e conecta o backend ao stream do ESP32-CAM. O computador e a câmera devem estar na mesma rede Wi-Fi. O `.bat` inicia o backend e o painel, mas não grava o firmware; após alterar o sketch, grave-o uma vez pela Arduino IDE.
 O script iniciará:
 - **Backend Flask & API**: [http://localhost:5000](http://localhost:5000)
 - **Painel Administrativo Web**: [http://localhost:3000](http://localhost:3000)

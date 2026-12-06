@@ -25,25 +25,34 @@ logger = logging.getLogger("captura_dataset")
 
 class FonteESP32Cam:
     def __init__(self, url: str, timeout: int = 10):
+        import urllib.parse
+        parsed = urllib.parse.urlsplit(url)
+        candidatos = [url]
+        if ":" not in parsed.netloc:
+            candidatos.append(urllib.parse.urlunsplit((parsed.scheme, f"{parsed.netloc}:81", parsed.path, parsed.query, parsed.fragment)))
+        elif parsed.netloc.endswith(":81"):
+            candidatos.append(urllib.parse.urlunsplit((parsed.scheme, parsed.netloc[:-3], parsed.path, parsed.query, parsed.fragment)))
+
         self.url = url
         self._buffer = b""
-        try:
-            self._resposta = requests.get(url, stream=True, timeout=timeout)
-        except requests.exceptions.RequestException as e:
-            raise ConnectionError(f"Não foi possível conectar em {url}: {e}") from e
+        self._resposta = None
+        ultimo_erro = None
 
-        if self._resposta.status_code != 200:
-            raise ConnectionError(
-                f"ESP32-CAM respondeu com status HTTP {self._resposta.status_code} em {url}"
-            )
+        for u in candidatos:
+            try:
+                r = requests.get(u, stream=True, timeout=timeout)
+                if r.status_code == 200 and "multipart" in r.headers.get("Content-Type", ""):
+                    self._resposta = r
+                    self.url = u
+                    break
+                r.close()
+            except Exception as e:
+                ultimo_erro = e
 
-        content_type = self._resposta.headers.get("Content-Type", "")
-        if "multipart" not in content_type:
-            self._resposta.close()
+        if not self._resposta:
             raise ConnectionError(
-                f"A resposta de {url} não é um stream de vídeo (Content-Type recebido: "
-                f"'{content_type or 'nenhum'}'). Confira se a URL termina em '/stream', "
-                f"ex.: http://SEU_IP_AQUI/stream"
+                f"Não foi possível conectar ao stream em {url} (nem na porta 81): {ultimo_erro}. "
+                f"Confira se o ESP32-CAM está ligado no mesmo Wi-Fi."
             )
 
         self._iterador = self._resposta.iter_content(chunk_size=1024)

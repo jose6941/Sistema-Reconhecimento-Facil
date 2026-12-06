@@ -4,27 +4,38 @@ Sistema de Reconhecimento Facial de Baixo Custo - Servidor de Processamento
 TCC - IFSP Câmpus Birigui
 ============================================================================
 
-Recebe imagens enviadas pelo ESP32-CAM via HTTP POST (multipart/form-data),
+Recebe imagens do ESP32-CAM (stream MJPEG contínuo ou POST multipart),
 executa o pipeline de visão computacional (pré-processamento, detecção facial
-via Haar Cascade e reconhecimento via LBPH) e responde com um JSON indicando
-se o acesso deve ser autorizado.
+via Haar Cascade e reconhecimento via LBPH) e registra os acessos.
 
-Disponibiliza também uma API REST completa e eventos em tempo real (SSE)
-para integração com o painel web em Next.js (Abas: Ao vivo, Pessoas, Histórico).
+Disponibiliza também uma API REST e eventos em tempo real (SSE) para o
+painel web em Next.js (Abas: Ao vivo, Pessoas, Histórico).
+
+Principais correções desta versão:
+  - Detecção facial IDÊNTICA no treino e no reconhecimento (mesma função).
+  - Rejeição de rostos pequenos demais e de imagens tremidas (filtro de nitidez).
+  - Votação temporal: a decisão exige VOTOS_MINIMOS frames concordantes.
+  - Troca atômica do modelo LBPH (sem condição de corrida durante o retreino).
+  - Fim das threads "fantasmas" ao reconectar a câmera (controle por geração).
+  - Vídeo do painel na taxa da câmera (a inferência apenas sobrepõe a caixa).
+  - IDs de pessoas estáveis (ids_pastas.json), sem renumerar ao cadastrar alguém.
+  - Recortes salvos com margem, para que o retreino consiga reaproveitá-los.
 """
 
 import os
-import sys
 import json
-import logging
-import argparse
+import time
 import queue
 import shutil
+import logging
+import argparse
 import threading
+from collections import deque, Counter
 from datetime import datetime
 
 import cv2
 import numpy as np
+import requests
 from flask import Flask, request, jsonify, Response, send_from_directory
 from flask_cors import CORS
 
@@ -34,36 +45,67 @@ import banco_dados
 # CONFIGURAÇÕES GERAIS E DIRETÓRIOS
 # --------------------------------------------------------------------------
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATASET_DIR = os.path.join(BASE_DIR, "dataset")          # dataset/<id>/*.jpg
+DATASET_DIR = os.path.join(BASE_DIR, "dataset")             # dataset/<nome_pessoa>/*.jpg
 MODEL_PATH = os.path.join(BASE_DIR, "modelo_lbph.yml")
-LABELS_PATH = os.path.join(BASE_DIR, "labels.json")       # {"0": "Fulano", "1": "Ciclano"}
+LABELS_PATH = os.path.join(BASE_DIR, "labels.json")          # {"0": "Fulano", "1": "Ciclano"}
+IDS_PASTAS_PATH = os.path.join(BASE_DIR, "ids_pastas.json")  # {"fulano": 0, "ciclano": 1}
 
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 DESCONHECIDOS_DIR = os.path.join(STATIC_DIR, "desconhecidos")
 ACESSOS_DIR = os.path.join(STATIC_DIR, "acessos")
 
-os.makedirs(DATASET_DIR, exist_ok=True)
-os.makedirs(STATIC_DIR, exist_ok=True)
-os.makedirs(DESCONHECIDOS_DIR, exist_ok=True)
-os.makedirs(ACESSOS_DIR, exist_ok=True)
-
-# Limiar de confiança do LBPH: quanto MENOR o valor retornado pelo OpenCV,
-# mais parecido é o rosto (é uma distância euclidiana/qui-quadrado, não probabilidade).
-# Valores típicos calibrados: entre 55.0 e 70.0.
-LBPH_CONFIDENCE_THRESHOLD = 65.0
+for _d in (DATASET_DIR, STATIC_DIR, DESCONHECIDOS_DIR, ACESSOS_DIR):
+    os.makedirs(_d, exist_ok=True)
 
 HAAR_CASCADE_PATH = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+CAMERA_ID = "CAM-01 · Portaria"
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
+# --- Reconhecimento ---
+# LBPH retorna uma DISTÂNCIA (quanto menor, mais parecido). Calibre com dados reais:
+# registre as distâncias de pessoas cadastradas e não cadastradas e escolha o
+# valor que melhor separa os dois grupos.
+LBPH_CONFIDENCE_THRESHOLD = 65.0
+FACE_SIZE = (200, 200)            # Tamanho do ROI normalizado (treino e reconhecimento)
+
+# --- Detecção (usada igualmente no treino e no reconhecimento) ---
+HAAR_SCALE_FACTOR = 1.1
+HAAR_MIN_NEIGHBORS = 6
+TAMANHO_MIN_BUSCA = 40            # Menor rosto que o Haar procura (px)
+TAMANHO_MIN_FACE = 70             # Menor rosto aceito para reconhecer (px na imagem original)
+APLICAR_MEDIANA = False           # Mediana apaga textura usada pelo LBPH; ative só se ainda houver riscos
+
+# --- Qualidade ---
+# Variância do Laplaciano no rosto. Abaixo disso = tremido/sem foco.
+# Calibre observando o campo "nitidez" retornado/logado.
+NITIDEZ_MINIMA = 40.0
+MARGEM_RECORTE = 0.30             # Margem salva ao redor do rosto nas capturas (30% de cada lado)
+
+# --- Treino ---
+MINIMO_FOTOS_RECOMENDADO = 15
+LARGURA_MAX_TREINO = 640          # Fotos maiores (ex.: celular) são reduzidas...
+LARGURA_REF_TREINO = 400          # ...para ~400 px, aproximando a resolução CIF da câmera
+
+# --- Decisão temporal (stream) ---
+VOTOS_JANELA = 5                  # Últimos N frames com rosto válido
+VOTOS_MINIMOS = 3                 # Mínimo de frames concordantes para decidir
+FRAMES_SEM_FACE_RESET = 5         # Frames sem rosto que zeram a votação
+DEBOUNCE_AUTORIZADO = 4.0         # s entre registros da mesma pessoa
+DEBOUNCE_DESCONHECIDO = 10.0      # s entre registros de desconhecidos
+VALIDADE_ANOTACAO = 0.6           # s que a caixa continua desenhada no vídeo
+
+COR_VERDE = (0, 200, 0)
+COR_VERMELHA = (0, 0, 255)
+COR_AMARELA = (0, 200, 255)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("reconhecimento_facial")
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
-CORS(app)  # Permite requisições do frontend Next.js (port 3000)
+CORS(app)  # Permite requisições do frontend Next.js (porta 3000)
 
-# Fila para Server-Sent Events (SSE) para atualizar a aba "Ao vivo" em tempo real
+# --------------------------------------------------------------------------
+# ESTADO GLOBAL E SSE
+# --------------------------------------------------------------------------
 eventos_clientes = []
 ultimo_reconhecimento = {
     "status": "idle",
@@ -72,12 +114,12 @@ ultimo_reconhecimento = {
     "confidence": 0.0,
     "data_hora": None,
     "foto_url": None,
-    "camera_id": "CAM-01 · Portaria",
+    "camera_id": CAMERA_ID,
 }
 
 
 def notificar_clientes_sse(evento: dict):
-    """Envia um evento JSON para todos os navegadores conectados via Server-Sent Events."""
+    """Envia um evento JSON para todos os navegadores conectados via SSE."""
     for q in list(eventos_clientes):
         try:
             q.put_nowait(evento)
@@ -86,487 +128,747 @@ def notificar_clientes_sse(evento: dict):
 
 
 # --------------------------------------------------------------------------
+# FUNÇÕES AUXILIARES (compartilhadas entre treino e reconhecimento)
+# --------------------------------------------------------------------------
+def nome_para_pasta(nome: str) -> str:
+    pasta = (nome or "").strip().lower().replace(" ", "_")
+    return "".join(c for c in pasta if c.isalnum() or c == "_")
+
+
+def pasta_para_nome(pasta: str) -> str:
+    return pasta.replace("_", " ").title()
+
+
+def preprocessar(image_bgr):
+    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
+    if APLICAR_MEDIANA:
+        gray = cv2.medianBlur(gray, 3)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    return clahe.apply(gray)
+
+
+def detectar_face_principal(cascade, gray):
+    """Retorna a maior face (x, y, w, h) ou None. Mesma função no treino e no reconhecimento."""
+    faces = cascade.detectMultiScale(
+        gray,
+        scaleFactor=HAAR_SCALE_FACTOR,
+        minNeighbors=HAAR_MIN_NEIGHBORS,
+        minSize=(TAMANHO_MIN_BUSCA, TAMANHO_MIN_BUSCA),
+    )
+    if len(faces) == 0:
+        return None
+    x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+    return int(x), int(y), int(w), int(h)
+
+
+def normalizar_face(gray, box):
+    x, y, w, h = box
+    roi = gray[y:y + h, x:x + w]
+    interp = cv2.INTER_AREA if w > FACE_SIZE[0] else cv2.INTER_LINEAR
+    return cv2.resize(roi, FACE_SIZE, interpolation=interp)
+
+
+def medir_nitidez(gray_face):
+    return float(cv2.Laplacian(gray_face, cv2.CV_64F).var())
+
+
+def recorte_com_margem(img, box, margem=MARGEM_RECORTE):
+    x, y, w, h = box
+    mx, my = int(w * margem), int(h * margem)
+    x0, y0 = max(0, x - mx), max(0, y - my)
+    x1, y1 = min(img.shape[1], x + w + mx), min(img.shape[0], y + h + my)
+    return img[y0:y1, x0:x1].copy()
+
+
+def face_de_recorte_salvo(gray):
+    """Fallback do treino: imagem já é um recorte com margem; remove a margem."""
+    h, w = gray.shape[:2]
+    fator = 1.0 + 2 * MARGEM_RECORTE
+    fw, fh = int(w / fator), int(h / fator)
+    return ((w - fw) // 2, (h - fh) // 2, fw, fh)
+
+
+def ajustar_escala_treino(img):
+    """Reduz fotos grandes (celular) para resolução próxima à da câmera."""
+    h, w = img.shape[:2]
+    if w > LARGURA_MAX_TREINO:
+        escala = LARGURA_REF_TREINO / float(w)
+        img = cv2.resize(img, (LARGURA_REF_TREINO, int(h * escala)), interpolation=cv2.INTER_AREA)
+    return img
+
+
+def desenhar_anotacao(img, box, cor, rotulo):
+    x, y, w, h = box
+    cv2.rectangle(img, (x, y), (x + w, y + h), cor, 2)
+    cv2.putText(img, rotulo, (x, max(25, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, cor, 2)
+
+
+# --- IDs estáveis por pasta (não renumera ao cadastrar alguém novo) ---
+_ids_lock = threading.Lock()
+
+
+def _carregar_ids_pastas():
+    if os.path.exists(IDS_PASTAS_PATH):
+        with open(IDS_PASTAS_PATH, "r", encoding="utf-8") as f:
+            return {k: int(v) for k, v in json.load(f).items()}
+    # Migração: preserva os IDs do labels.json antigo, se existir
+    mapa = {}
+    if os.path.exists(LABELS_PATH):
+        try:
+            with open(LABELS_PATH, "r", encoding="utf-8") as f:
+                for k, v in json.load(f).items():
+                    mapa[nome_para_pasta(v)] = int(k)
+        except Exception as e:
+            logger.warning("Não foi possível migrar labels.json: %s", e)
+    return mapa
+
+
+def obter_ou_criar_id(pasta: str) -> int:
+    with _ids_lock:
+        mapa = _carregar_ids_pastas()
+        if pasta not in mapa:
+            mapa[pasta] = max(mapa.values(), default=-1) + 1
+            with open(IDS_PASTAS_PATH, "w", encoding="utf-8") as f:
+                json.dump(mapa, f, ensure_ascii=False, indent=2)
+        return mapa[pasta]
+
+
+# --- Cache curto do status (ativo/revogado) para não consultar o banco a cada frame ---
+_cache_status = {}
+
+
+def status_usuario(uid):
+    agora = time.monotonic()
+    item = _cache_status.get(uid)
+    if item and agora - item[1] < 3.0:
+        return item[0]
+    s = banco_dados.obter_status_usuario(uid)
+    _cache_status[uid] = (s, agora)
+    return s
+
+
+# --------------------------------------------------------------------------
 # PIPELINE DE VISÃO COMPUTACIONAL
 # --------------------------------------------------------------------------
 class FaceRecognitionPipeline:
     def __init__(self):
         self.face_cascade = cv2.CascadeClassifier(HAAR_CASCADE_PATH)
-        self.recognizer = cv2.face.LBPHFaceRecognizer_create()
+        self.cascade_lock = threading.Lock()
+        self.model_lock = threading.Lock()
+        self.recognizer = None
         self.labels = {}
         self._load_model()
 
     def _load_model(self):
-        if os.path.exists(MODEL_PATH) and os.path.exists(LABELS_PATH):
-            try:
-                self.recognizer.read(MODEL_PATH)
-                with open(LABELS_PATH, "r", encoding="utf-8") as f:
-                    self.labels = {int(k): v for k, v in json.load(f).items()}
-                logger.info("Modelo LBPH carregado com sucesso (%d identidades).", len(self.labels))
-            except Exception as e:
-                logger.error("Erro ao carregar modelo LBPH: %s", e)
-        else:
-            logger.warning(
-                "Modelo treinado não encontrado. O sistema operará aguardando treinamento."
-            )
+        """Carrega em um objeto NOVO e troca de forma atômica (seguro durante a inferência)."""
+        if not (os.path.exists(MODEL_PATH) and os.path.exists(LABELS_PATH)):
+            logger.warning("Modelo treinado não encontrado. O sistema aguardará treinamento.")
+            return
+        try:
+            novo = cv2.face.LBPHFaceRecognizer_create()
+            novo.read(MODEL_PATH)
+            with open(LABELS_PATH, "r", encoding="utf-8") as f:
+                labels = {int(k): v for k, v in json.load(f).items()}
+            with self.model_lock:
+                self.recognizer = novo
+                self.labels = labels
+            logger.info("Modelo LBPH carregado (%d identidades).", len(labels))
+        except Exception as e:
+            logger.error("Erro ao carregar modelo LBPH: %s", e)
 
-    @staticmethod
-    def preprocess(image_bgr):
-        gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-        gray = cv2.equalizeHist(gray)  # equalização de histograma p/ variações de iluminação
-        gray = cv2.GaussianBlur(gray, (3, 3), 0)  # leve suavização de ruído
-        return gray
-
-    def detect_faces(self, gray_image):
-        faces = self.face_cascade.detectMultiScale(
-            gray_image,
-            scaleFactor=1.1,
-            minNeighbors=6,
-            minSize=(80, 80),
-        )
-        return faces
-
-    @staticmethod
-    def crop_and_normalize(gray_image, face_box, size=(200, 200)):
-        (x, y, w, h) = face_box
-        face_roi = gray_image[y:y + h, x:x + w]
-        face_roi = cv2.resize(face_roi, size, interpolation=cv2.INTER_LINEAR)
-        return face_roi
-
-    def recognize(self, face_roi):
-        label_id, confidence = self.recognizer.predict(face_roi)
-        return label_id, confidence
+    @property
+    def modelo_carregado(self):
+        return self.recognizer is not None and bool(self.labels)
 
     def process_image(self, image_bytes):
-        np_arr = np.frombuffer(image_bytes, np.uint8)
-        image_bgr = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+        image_bgr = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
         if image_bgr is None:
             return {"status": "error", "message": "Imagem inválida ou corrompida."}
+        return self.analisar_imagem(image_bgr)
 
-        gray = self.preprocess(image_bgr)
-        faces = self.detect_faces(gray)
+    def analisar_imagem(self, image_bgr):
+        gray = preprocessar(image_bgr)
+        with self.cascade_lock:
+            box = detectar_face_principal(self.face_cascade, gray)
 
-        if len(faces) == 0:
-            return {
-                "status": "no_face_detected",
-                "image_bgr": image_bgr,
-                "faces": [],
-            }
+        if box is None:
+            return {"status": "no_face_detected", "image_bgr": image_bgr}
 
-        # Usa a maior face detectada (mais próxima da câmera)
-        faces = sorted(faces, key=lambda f: f[2] * f[3], reverse=True)
-        face_roi = self.crop_and_normalize(gray, faces[0])
-        (x, y, w, h) = faces[0]
+        x, y, w, h = box
+        base = {
+            "image_bgr": image_bgr,
+            "box": box,
+            "face_crop": recorte_com_margem(image_bgr, box),
+        }
 
-        # Recorte colorido da face para salvar em capturas
-        face_color = image_bgr[max(0, y):min(image_bgr.shape[0], y + h), max(0, x):min(image_bgr.shape[1], x + w)]
+        if w < TAMANHO_MIN_FACE:
+            return {**base, "status": "face_too_small", "message": "Aproxime-se da câmera."}
 
-        if not self.labels:
-            return {
-                "status": "error",
-                "message": "Modelo não treinado.",
-                "image_bgr": image_bgr,
-                "box": (int(x), int(y), int(w), int(h)),
-            }
+        nitidez = medir_nitidez(gray[y:y + h, x:x + w])
+        base["nitidez"] = round(nitidez, 1)
+        if nitidez < NITIDEZ_MINIMA:
+            return {**base, "status": "low_quality", "message": "Imagem tremida ou sem foco."}
 
-        label_id, distance = self.recognize(face_roi)
+        face_roi = normalizar_face(gray, box)
+        with self.model_lock:
+            if self.recognizer is None or not self.labels:
+                return {**base, "status": "error", "message": "Modelo não treinado."}
+            label_id, distance = self.recognizer.predict(face_roi)
+            user_name = self.labels.get(int(label_id), "desconhecido")
 
+        distance = float(distance)
         if distance <= LBPH_CONFIDENCE_THRESHOLD:
-            user_name = self.labels.get(label_id, "desconhecido")
-            # Normaliza a distância para uma pseudo-confiança percentual apenas p/ leitura humana
-            pseudo_confidence = max(0.0, 1.0 - (distance / 100.0))
             return {
+                **base,
                 "status": "authorized",
                 "user": user_name,
                 "user_id": int(label_id),
-                "confidence": round(pseudo_confidence, 2),
-                "distance_lbph": round(float(distance), 2),
-                "image_bgr": image_bgr,
-                "face_crop": face_color,
-                "box": (int(x), int(y), int(w), int(h)),
+                "confidence": round(max(0.0, 1.0 - distance / 100.0), 2),
+                "distance_lbph": round(distance, 2),
             }
-        else:
-            return {
-                "status": "denied",
-                "user": None,
-                "user_id": None,
-                "confidence": 0.0,
-                "distance_lbph": round(float(distance), 2),
-                "image_bgr": image_bgr,
-                "face_crop": face_color,
-                "box": (int(x), int(y), int(w), int(h)),
-            }
+        return {
+            **base,
+            "status": "denied",
+            "user": None,
+            "user_id": None,
+            "confidence": 0.0,
+            "distance_lbph": round(distance, 2),
+        }
 
 
 pipeline = FaceRecognitionPipeline()
 
 
 # --------------------------------------------------------------------------
-# WORKER DE PROCESSAMENTO CONTÍNUO VIA STREAM DO ESP32-CAM
+# REGISTRO DE EVENTOS (compartilhado entre stream e POST /reconhecer)
 # --------------------------------------------------------------------------
-import time
-import requests
+def registrar_evento(status: str, resultado: dict) -> dict:
+    """Salva o recorte, grava o log, atualiza o estado 'Ao vivo' e notifica via SSE."""
+    global ultimo_reconhecimento
+
+    timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    foto_rel_path = None
+    usuario_nome = resultado.get("user")
+    crop = resultado.get("face_crop")
+    tem_crop = crop is not None and getattr(crop, "size", 0) > 0
+
+    if status == "denied":
+        if tem_crop:
+            filename = f"desconhecido_{timestamp_str}.jpg"
+            cv2.imwrite(os.path.join(DESCONHECIDOS_DIR, filename), crop)
+            foto_rel_path = f"/static/desconhecidos/{filename}"
+            captura_id = banco_dados.salvar_captura_desconhecida(foto_rel_path)
+            resultado["captura_id"] = captura_id
+            usuario_nome = f"Desconhecido #{captura_id}"
+        else:
+            usuario_nome = "Desconhecido"
+    elif status in ("authorized", "revoked") and tem_crop:
+        filename = f"acesso_{timestamp_str}.jpg"
+        cv2.imwrite(os.path.join(ACESSOS_DIR, filename), crop)
+        foto_rel_path = f"/static/acessos/{filename}"
+
+    agora_iso = datetime.now().isoformat(timespec="seconds")
+    confianca = float(resultado.get("confidence", 0.0))
+    distancia = resultado.get("distance_lbph")
+
+    log_id = banco_dados.registrar_log(
+        usuario_id=resultado.get("user_id"),
+        usuario_nome=usuario_nome,
+        status=status,
+        confianca=confianca,
+        distancia_lbph=distancia,
+        foto_path=foto_rel_path,
+    )
+
+    ultimo_reconhecimento = {
+        "status": status,
+        "user": usuario_nome,
+        "user_id": resultado.get("user_id"),
+        "confidence": confianca,
+        "distance_lbph": distancia,
+        "data_hora": agora_iso,
+        "foto_url": foto_rel_path,
+        "camera_id": CAMERA_ID,
+    }
+
+    notificar_clientes_sse({
+        "tipo": "novo_acesso",
+        "dados": {
+            "id": log_id,
+            "data_hora": agora_iso,
+            "usuario_nome": usuario_nome,
+            "status": status,
+            "confianca": confianca,
+            "distancia_lbph": distancia,
+            "foto_path": foto_rel_path,
+        },
+    })
+
+    resultado.update({
+        "status": status,
+        "user": usuario_nome,
+        "foto_path": foto_rel_path,
+        "data_hora": agora_iso,
+        "log_id": log_id,
+    })
+    return resultado
 
 
+# --------------------------------------------------------------------------
+# WORKER DO STREAM DO ESP32-CAM
+# --------------------------------------------------------------------------
 class ESP32StreamWorker:
     """
-    Consome o stream MJPEG contínuo do ESP32-CAM em segundo plano,
-    detecta aproximação de pessoas, aplica o reconhecimento facial LBPH,
-    executa debounce anti-spam para não sobrecarregar os logs e
-    notifica a interface web Next.js via Server-Sent Events (SSE).
+    - Thread de rede: lê o MJPEG do ESP32 e publica cada frame imediatamente para o
+      painel (vídeo na taxa real da câmera), sobrepondo a última caixa detectada.
+    - Thread de inferência: processa sempre o frame mais recente, atualiza a caixa,
+      faz a votação temporal e registra os acessos.
+    - Controle por "geração": threads de conexões antigas encerram sozinhas.
     """
 
     def __init__(self):
         self.running = False
+        self.connected = False
         self.url = None
-        self.thread = None
-        self.fps = 0.0
+        self.geracao = 0
+        self.resp_atual = None
+        self.thread_network = None
+        self.thread_infer = None
+
+        self.fps = 0.0                 # frames recebidos da câmera por segundo
+        self.fps_inferencia = 0.0      # frames analisados por segundo
         self.last_frame_ts = None
-        self.last_log_time = {}  # {user_key: timestamp}
-        self.debounce_seconds = 4.0  # Tempo mínimo entre registros da mesma pessoa
+
+        self.frame_condition = threading.Condition()
+        self.latest_raw_jpeg = None
+        self.latest_stream_jpeg = None
+        self.frame_id = 0
+        self.new_frame_event = threading.Event()
+
+        self.anotacao_lock = threading.Lock()
+        self.anotacao = None           # {"box", "cor", "rotulo", "ts"}
+
+        self.votos = deque(maxlen=VOTOS_JANELA)
+        self.frames_sem_face = 0
+        self.last_log_time = {}
+        self.last_frame_saved_ts = 0.0
+        self.frame_save_interval_seconds = 0.5
+
+    # ---------------- controle ----------------
+    def _ativo(self, g):
+        return self.running and g == self.geracao
 
     def conectar(self, base_url: str):
         self.desconectar()
         base = base_url.strip().rstrip("/")
         if not base.startswith("http"):
             base = "http://" + base
+        self.url = base if base.endswith(("/stream", "/capture")) else base + "/stream"
 
-        if base.endswith("/stream") or base.endswith("/capture"):
-            self.url = base
-        else:
-            self.url = base + "/stream"
-
+        self.geracao += 1
+        g = self.geracao
         self.running = True
-        self.thread = threading.Thread(target=self._loop_stream, daemon=True)
-        self.thread.start()
-        logger.info("Worker de Stream ESP32-CAM iniciado para: %s", self.url)
+        self.connected = False
+        self.votos.clear()
+        self.frames_sem_face = 0
+
+        self.thread_network = threading.Thread(target=self._loop_stream, args=(g,), daemon=True)
+        self.thread_infer = threading.Thread(target=self._loop_inferencia, args=(g,), daemon=True)
+        self.thread_network.start()
+        self.thread_infer.start()
+        logger.info("Worker de stream iniciado para: %s", self.url)
 
     def desconectar(self):
         self.running = False
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=1.5)
-        self.thread = None
+        self.connected = False
+        self.geracao += 1  # invalida threads antigas
+
+        resp = self.resp_atual
+        if resp is not None:
+            try:
+                resp.close()  # desbloqueia a leitura do socket
+            except Exception:
+                pass
+
+        self.new_frame_event.set()
+        with self.frame_condition:
+            self.frame_condition.notify_all()
+
+        atual = threading.current_thread()
+        for t in (self.thread_network, self.thread_infer):
+            if t and t.is_alive() and t is not atual:
+                t.join(timeout=2.0)
+
+        self.thread_network = None
+        self.thread_infer = None
         self.url = None
         self.fps = 0.0
-        logger.info("Worker de Stream ESP32-CAM desconectado.")
+        self.fps_inferencia = 0.0
+        with self.frame_condition:
+            self.latest_raw_jpeg = None
+            self.latest_stream_jpeg = None
+        with self.anotacao_lock:
+            self.anotacao = None
+        logger.info("Worker de stream desconectado.")
 
     def obter_status(self):
         return {
-            "conectado": self.running and bool(self.thread and self.thread.is_alive()),
+            "conectado": self.running and self.connected
+                         and bool(self.thread_network and self.thread_network.is_alive()),
             "url": self.url,
             "fps": self.fps,
+            "fps_inferencia": self.fps_inferencia,
             "ultimo_frame_ts": self.last_frame_ts,
         }
 
-    def _loop_stream(self):
-        buffer = b""
+    def obter_frame_stream(self):
+        with self.frame_condition:
+            return self.latest_stream_jpeg
+
+    def obter_novo_frame(self, ultimo_id_visto: int, timeout: float = 0.5):
+        """Retorna (novo_id, frame) apenas quando há frame novo, sem duplicar."""
+        with self.frame_condition:
+            if self.frame_id == ultimo_id_visto and self.running:
+                self.frame_condition.wait(timeout=timeout)
+            if self.frame_id != ultimo_id_visto and self.latest_stream_jpeg is not None:
+                return self.frame_id, self.latest_stream_jpeg
+            return ultimo_id_visto, None
+
+    @staticmethod
+    def _obter_candidatos_url(base_url: str):
+        """Testa a URL informada e a alternativa na porta 81 (padrão do CameraWebServer)."""
+        import urllib.parse
+        p = urllib.parse.urlsplit(base_url)
+        candidatos = [base_url]
+        if ":" not in p.netloc:
+            candidatos.append(urllib.parse.urlunsplit((p.scheme, f"{p.netloc}:81", p.path, p.query, p.fragment)))
+        elif p.netloc.endswith(":81"):
+            candidatos.append(urllib.parse.urlunsplit((p.scheme, p.netloc[:-3], p.path, p.query, p.fragment)))
+        return candidatos
+
+    # ---------------- thread de rede ----------------
+    def _loop_stream(self, g):
         frames_count = 0
         fps_start = time.time()
-        falhas_consecutivas = 0
+        falhas = 0
 
-        while self.running:
-            try:
-                logger.info("Conectando ao stream do ESP32 em %s ...", self.url)
-                resp = requests.get(self.url, stream=True, timeout=8)
-                if resp.status_code != 200:
-                    falhas_consecutivas += 1
-                    time.sleep(2)
-                    continue
-
-                falhas_consecutivas = 0
-                for chunk in resp.iter_content(chunk_size=2048):
-                    if not self.running:
+        while self._ativo(g):
+            resp, url_ativa = None, None
+            for u in self._obter_candidatos_url(self.url):
+                if not self._ativo(g):
+                    break
+                try:
+                    logger.info("Conectando ao stream do ESP32 em %s ...", u)
+                    r = requests.get(u, stream=True, timeout=(3, 5))
+                    if r.status_code == 200:
+                        resp, url_ativa = r, u
                         break
-                    buffer += chunk
-                    inicio = buffer.find(b"\xff\xd8")  # JPEG SOI
-                    fim = buffer.find(b"\xff\xd9")     # JPEG EOI
+                    r.close()
+                except requests.RequestException:
+                    pass
 
-                    if inicio != -1 and fim != -1 and fim > inicio:
-                        jpg_bytes = buffer[inicio:fim + 2]
-                        buffer = buffer[fim + 2:]
+            if resp is None:
+                if not self._ativo(g):
+                    break
+                falhas += 1
+                self.connected = False
+                if falhas % 5 == 1:
+                    logger.warning("Falha ao conectar no stream (%s). Verifique IP/alimentação.", self.url)
+                time.sleep(2)
+                continue
 
-                        self._processar_frame(jpg_bytes)
+            if not self._ativo(g):
+                resp.close()
+                break
+
+            self.resp_atual = resp
+            self.url = url_ativa
+            self.connected = True
+            falhas = 0
+            logger.info("Conectado ao stream do ESP32: %s", self.url)
+
+            buffer = bytearray()
+            try:
+                for chunk in resp.iter_content(chunk_size=16384):
+                    if not self._ativo(g):
+                        break
+                    if not chunk:
+                        continue
+                    buffer.extend(chunk)
+
+                    ultimo_jpeg = None
+                    while True:
+                        inicio = buffer.find(b"\xff\xd8")
+                        if inicio < 0:
+                            del buffer[:-1]  # mantém 1 byte (pode ser metade do marcador)
+                            break
+                        if inicio > 0:
+                            del buffer[:inicio]
+                        fim = buffer.find(b"\xff\xd9", 2)
+                        if fim < 0:
+                            break
+                        ultimo_jpeg = bytes(buffer[:fim + 2])
+                        del buffer[:fim + 2]
+
+                    if ultimo_jpeg:
+                        self._novo_frame_recebido(ultimo_jpeg)
                         frames_count += 1
                         agora = time.time()
-                        if agora - fps_start >= 2.0:
+                        if agora - fps_start >= 1.0:
                             self.fps = round(frames_count / (agora - fps_start), 1)
                             frames_count = 0
                             fps_start = agora
 
-                    if len(buffer) > 2_000_000:
-                        buffer = buffer[-200_000:]
-                resp.close()
+                    if len(buffer) > 1_000_000:
+                        buffer.clear()
             except Exception as e:
-                falhas_consecutivas += 1
-                if falhas_consecutivas % 10 == 1:
-                    logger.warning("Instabilidade na conexão com o stream do ESP32 (%s): %s", self.url, e)
-                time.sleep(1.5)
+                if self._ativo(g):
+                    falhas += 1
+                    if falhas % 10 == 1:
+                        logger.warning("Instabilidade no stream do ESP32 (%s): %s", self.url, e)
+                    time.sleep(1.0)
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                if self.resp_atual is resp:
+                    self.resp_atual = None
+                if g == self.geracao:
+                    self.connected = False
+
+    def _novo_frame_recebido(self, jpeg: bytes):
+        with self.frame_condition:
+            self.latest_raw_jpeg = jpeg
+        self.new_frame_event.set()
+
+        saida = self._anotar_jpeg(jpeg)
+        with self.frame_condition:
+            self.latest_stream_jpeg = saida
+            self.frame_id += 1
+            self.frame_condition.notify_all()
+
+    def _anotar_jpeg(self, jpeg: bytes) -> bytes:
+        """Sem rosto recente: repassa o JPEG original (sem re-encode)."""
+        with self.anotacao_lock:
+            anot = self.anotacao
+        if anot is None or time.monotonic() - anot["ts"] > VALIDADE_ANOTACAO:
+            return jpeg
+        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return jpeg
+        desenhar_anotacao(img, anot["box"], anot["cor"], anot["rotulo"])
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        return buf.tobytes() if ok else jpeg
+
+    # ---------------- thread de inferência ----------------
+    def _loop_inferencia(self, g):
+        frames = 0
+        t0 = time.time()
+        while self._ativo(g):
+            try:
+                if not self.new_frame_event.wait(timeout=0.2):
+                    continue
+                self.new_frame_event.clear()
+                if not self._ativo(g):
+                    break
+                with self.frame_condition:
+                    frame_bytes = self.latest_raw_jpeg
+                if not frame_bytes:
+                    continue
+
+                self._processar_frame(frame_bytes)
+
+                frames += 1
+                agora = time.time()
+                if agora - t0 >= 1.0:
+                    self.fps_inferencia = round(frames / (agora - t0), 1)
+                    frames = 0
+                    t0 = agora
+            except Exception as e:
+                logger.error("Erro na inferência do frame: %s", e, exc_info=True)
+                time.sleep(0.05)
 
     def _processar_frame(self, jpg_bytes: bytes):
-        agora = time.time()
-        agora_iso = datetime.now().isoformat(timespec="seconds")
-        self.last_frame_ts = agora_iso
-
+        self.last_frame_ts = datetime.now().isoformat(timespec="seconds")
         resultado = pipeline.process_image(jpg_bytes)
         status = resultado.get("status")
+        img = resultado.get("image_bgr")
 
         if status == "no_face_detected":
-            # Atualiza o último frame da câmera para a tela Ao vivo mesmo sem rosto
-            if "image_bgr" in resultado and resultado["image_bgr"] is not None:
-                cv2.imwrite(os.path.join(STATIC_DIR, "ultimo_frame.jpg"), resultado["image_bgr"])
+            with self.anotacao_lock:
+                self.anotacao = None
+            self.frames_sem_face += 1
+            if self.frames_sem_face >= FRAMES_SEM_FACE_RESET:
+                self.votos.clear()
+            if img is not None:
+                self._salvar_ultimo_frame(img)
             return
 
-        # Rosto detectado no frame!
+        if "box" not in resultado:  # imagem corrompida
+            return
+        self.frames_sem_face = 0
+
+        # ----- anotação visual do frame -----
         if status == "authorized":
-            u_id = resultado.get("user_id")
-            user_status = banco_dados.obter_status_usuario(u_id)
-            if user_status == "revogado":
-                status = "revoked"
-                resultado["status"] = "revoked"
-                resultado["mensagem"] = "Acesso negado: Usuário com permissão revogada!"
+            if status_usuario(resultado["user_id"]) == "revogado":
+                cor, rotulo = COR_VERMELHA, f"{resultado['user']} (revogado)"
+            else:
+                cor, rotulo = COR_VERDE, f"{resultado['user']} ({resultado['confidence'] * 100:.0f}%)"
+        elif status == "denied":
+            cor, rotulo = COR_VERMELHA, "Desconhecido"
+        elif status == "face_too_small":
+            cor, rotulo = COR_AMARELA, "Aproxime-se"
+        elif status == "low_quality":
+            cor, rotulo = COR_AMARELA, "Imagem tremida"
+        else:
+            cor, rotulo = COR_AMARELA, resultado.get("message", "Aguarde")
 
-        # Atualiza a imagem com bounding box da face detectada
-        if "image_bgr" in resultado and resultado["image_bgr"] is not None:
-            frame_box = resultado["image_bgr"].copy()
-            if "box" in resultado:
-                (x, y, w, h) = resultado["box"]
-                cor = (0, 200, 0) if status == "authorized" else (0, 0, 255)
-                cv2.rectangle(frame_box, (x, y), (x + w, y + h), cor, 2)
-                rotulo = f"{resultado.get('user') or 'Desconhecido'} ({resultado.get('confidence', 0)*100:.0f}%)"
-                cv2.putText(frame_box, rotulo, (x, max(25, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, cor, 2)
-            cv2.imwrite(os.path.join(STATIC_DIR, "ultimo_frame.jpg"), frame_box)
+        with self.anotacao_lock:
+            self.anotacao = {"box": resultado["box"], "cor": cor, "rotulo": rotulo, "ts": time.monotonic()}
 
-        # Anti-spam / Debounce: evita registrar múltiplos acessos no mesmo segundo para a mesma pessoa
-        chave_debounce = resultado.get("user") or f"status_{status}"
-        ultimo_ts = self.last_log_time.get(chave_debounce, 0.0)
+        if img is not None:
+            frame_box = img.copy()
+            desenhar_anotacao(frame_box, resultado["box"], cor, rotulo)
+            self._salvar_ultimo_frame(frame_box)
 
-        if agora - ultimo_ts >= self.debounce_seconds:
-            self.last_log_time[chave_debounce] = agora
-            timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            foto_rel_path = None
+        if status not in ("authorized", "denied"):
+            return  # rosto pequeno/tremido/modelo ausente: não vota
 
-            if status == "denied":
-                if "face_crop" in resultado and resultado["face_crop"] is not None and resultado["face_crop"].size > 0:
-                    filename = f"desconhecido_{timestamp_str}.jpg"
-                    filepath = os.path.join(DESCONHECIDOS_DIR, filename)
-                    cv2.imwrite(filepath, resultado["face_crop"])
-                    foto_rel_path = f"/static/desconhecidos/{filename}"
+        # ----- votação temporal -----
+        voto = resultado["user_id"] if status == "authorized" else -1
+        enxuto = {k: resultado[k] for k in
+                  ("user", "user_id", "confidence", "distance_lbph", "face_crop", "nitidez")
+                  if k in resultado}
+        self.votos.append((voto, enxuto))
 
-                    captura_id = banco_dados.salvar_captura_desconhecida(foto_rel_path)
-                    resultado["captura_id"] = captura_id
-                    resultado["user"] = f"Desconhecido #{captura_id}"
-                else:
-                    resultado["user"] = "Desconhecido"
+        vencedor, qtd = Counter(v for v, _ in self.votos).most_common(1)[0]
+        if qtd < VOTOS_MINIMOS:
+            return
 
-            elif status in ("authorized", "revoked"):
-                if "face_crop" in resultado and resultado["face_crop"] is not None and resultado["face_crop"].size > 0:
-                    filename = f"acesso_{timestamp_str}.jpg"
-                    filepath = os.path.join(ACESSOS_DIR, filename)
-                    cv2.imwrite(filepath, resultado["face_crop"])
-                    foto_rel_path = f"/static/acessos/{filename}"
+        votos_vencedor = [r for v, r in self.votos if v == vencedor]
+        self.votos.clear()
 
-            log_id = banco_dados.registrar_log(
-                usuario_id=resultado.get("user_id"),
-                usuario_nome=resultado.get("user"),
-                status=status,
-                confianca=resultado.get("confidence", 0.0),
-                distancia_lbph=resultado.get("distance_lbph"),
-                foto_path=foto_rel_path,
-            )
+        melhor = dict(min(votos_vencedor, key=lambda r: r.get("distance_lbph", 999.0)))
+        dist_media = float(np.mean([r.get("distance_lbph", 0.0) for r in votos_vencedor]))
+        melhor["distance_lbph"] = round(dist_media, 2)
 
-            global ultimo_reconhecimento
-            ultimo_reconhecimento = {
-                "status": status,
-                "user": resultado.get("user"),
-                "user_id": resultado.get("user_id"),
-                "confidence": resultado.get("confidence", 0.0),
-                "distance_lbph": resultado.get("distance_lbph"),
-                "data_hora": agora_iso,
-                "foto_url": foto_rel_path,
-                "camera_id": "CAM-01 · Portaria",
-            }
+        if vencedor >= 0:
+            status_final = "authorized"
+            melhor["confidence"] = round(max(0.0, 1.0 - dist_media / 100.0), 2)
+            if status_usuario(vencedor) == "revogado":
+                status_final = "revoked"
+                melhor["mensagem"] = "Acesso negado: Usuário com permissão revogada!"
+        else:
+            status_final = "denied"
+            melhor["confidence"] = 0.0
 
-            notificar_clientes_sse({
-                "tipo": "novo_acesso",
-                "dados": {
-                    "id": log_id,
-                    "data_hora": agora_iso,
-                    "usuario_nome": resultado.get("user"),
-                    "status": status,
-                    "confianca": resultado.get("confidence", 0.0),
-                    "distancia_lbph": resultado.get("distance_lbph"),
-                    "foto_path": foto_rel_path,
-                },
-            })
+        # ----- debounce -----
+        chave = f"user_{vencedor}" if vencedor >= 0 else "desconhecido"
+        intervalo = DEBOUNCE_AUTORIZADO if vencedor >= 0 else DEBOUNCE_DESCONHECIDO
+        agora = time.monotonic()
+        if agora - self.last_log_time.get(chave, float("-inf")) < intervalo:
+            return
+        self.last_log_time[chave] = agora
 
-            logger.info("[Stream Auto-Log] %s -> %s", resultado.get("user"), status)
+        registrar_evento(status_final, melhor)
+        logger.info("[Stream] %s -> %s (dist. média %.1f, %d votos)",
+                    melhor.get("user"), status_final, dist_media, qtd)
+
+    def _salvar_ultimo_frame(self, frame):
+        agora = time.monotonic()
+        if agora - self.last_frame_saved_ts < self.frame_save_interval_seconds:
+            return
+        if cv2.imwrite(os.path.join(STATIC_DIR, "ultimo_frame.jpg"), frame):
+            self.last_frame_saved_ts = agora
 
 
 stream_worker = ESP32StreamWorker()
 
 
 # --------------------------------------------------------------------------
-# ROTAS PRINCIPAIS DE RECONHECIMENTO (ESP32-CAM)
+# ROTAS DE RECONHECIMENTO (POST DO ESP32-CAM)
 # --------------------------------------------------------------------------
 @app.route("/reconhecer", methods=["POST"])
 def reconhecer():
     """
-    Recebe imagem do ESP32-CAM via POST multipart/form-data.
-    Executa o pipeline, valida revogações, salva recortes se necessário,
-    grava no log do SQLite e notifica a interface web via SSE.
+    Recebe uma imagem via POST multipart/form-data (campo 'imagem').
+    Neste modo não há votação temporal (é um único frame).
+    Só registra no histórico decisões reais (authorized/revoked/denied).
     """
     if "imagem" not in request.files:
         return jsonify({"status": "error", "message": "Campo 'imagem' ausente."}), 400
 
-    file = request.files["imagem"]
-    image_bytes = file.read()
-
+    image_bytes = request.files["imagem"].read()
     if not image_bytes:
         return jsonify({"status": "error", "message": "Arquivo de imagem vazio."}), 400
 
     resultado = pipeline.process_image(image_bytes)
     status = resultado.get("status")
 
-    # 1. Regra de Negócio: Verificação de Revogação de Acesso
-    if status == "authorized":
-        u_id = resultado.get("user_id")
-        user_status = banco_dados.obter_status_usuario(u_id)
-        if user_status == "revogado":
-            resultado["status"] = "revoked"
-            status = "revoked"
-            resultado["mensagem"] = "Acesso negado: Usuário com permissão revogada!"
+    if status == "authorized" and status_usuario(resultado.get("user_id")) == "revogado":
+        status = "revoked"
+        resultado["status"] = "revoked"
+        resultado["mensagem"] = "Acesso negado: Usuário com permissão revogada!"
 
-    # 2. Armazenamento de Fotos e Recortes
-    timestamp_str = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    foto_rel_path = None
-
-    if status == "denied":
-        # Salva o recorte da face não identificada para permitir vinculação posterior na aba Pessoas
-        if "face_crop" in resultado and resultado["face_crop"] is not None and resultado["face_crop"].size > 0:
-            filename = f"desconhecido_{timestamp_str}.jpg"
-            filepath = os.path.join(DESCONHECIDOS_DIR, filename)
-            cv2.imwrite(filepath, resultado["face_crop"])
-            foto_rel_path = f"/static/desconhecidos/{filename}"
-
-            captura_id = banco_dados.salvar_captura_desconhecida(foto_rel_path)
-            resultado["captura_id"] = captura_id
-            resultado["user"] = f"Desconhecido #{captura_id}"
-        else:
-            resultado["user"] = "Desconhecido"
-
-    elif status in ("authorized", "revoked"):
-        if "face_crop" in resultado and resultado["face_crop"] is not None and resultado["face_crop"].size > 0:
-            filename = f"acesso_{timestamp_str}.jpg"
-            filepath = os.path.join(ACESSOS_DIR, filename)
-            cv2.imwrite(filepath, resultado["face_crop"])
-            foto_rel_path = f"/static/acessos/{filename}"
-
-    # Salva o último frame com bounding box para visualização ao vivo no Next.js
-    if "image_bgr" in resultado and resultado["image_bgr"] is not None:
-        frame_box = resultado["image_bgr"].copy()
+    img = resultado.get("image_bgr")
+    if img is not None:
+        frame_box = img.copy()
         if "box" in resultado:
-            (x, y, w, h) = resultado["box"]
-            cor = (0, 200, 0) if status == "authorized" else (0, 0, 255)
-            cv2.rectangle(frame_box, (x, y), (x + w, y + h), cor, 2)
-            cv2.putText(
-                frame_box,
-                f"{resultado.get('user') or 'Desconhecido'} ({resultado.get('confidence', 0)*100:.0f}%)",
-                (x, max(25, y - 8)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                cor,
-                2,
-            )
+            cor = COR_VERDE if status == "authorized" else (
+                COR_VERMELHA if status in ("denied", "revoked") else COR_AMARELA)
+            rotulo = f"{resultado.get('user') or 'Desconhecido'} ({resultado.get('confidence', 0) * 100:.0f}%)"
+            desenhar_anotacao(frame_box, resultado["box"], cor, rotulo)
         cv2.imwrite(os.path.join(STATIC_DIR, "ultimo_frame.jpg"), frame_box)
 
-    resultado["foto_path"] = foto_rel_path
-    agora_iso = datetime.now().isoformat(timespec="seconds")
-    resultado["data_hora"] = agora_iso
+    if status in ("authorized", "revoked", "denied"):
+        registrar_evento(status, resultado)
 
-    # 3. Registra no banco de dados SQLite
-    log_id = banco_dados.registrar_log(
-        usuario_id=resultado.get("user_id"),
-        usuario_nome=resultado.get("user"),
-        status=resultado.get("status", "error"),
-        confianca=resultado.get("confidence", 0.0),
-        distancia_lbph=resultado.get("distance_lbph"),
-        foto_path=foto_rel_path,
-    )
-    resultado["log_id"] = log_id
-
-    # 4. Atualiza estado em memória para a tela Ao vivo
-    global ultimo_reconhecimento
-    ultimo_reconhecimento = {
-        "status": resultado.get("status"),
-        "user": resultado.get("user"),
-        "user_id": resultado.get("user_id"),
-        "confidence": resultado.get("confidence", 0.0),
-        "distance_lbph": resultado.get("distance_lbph"),
-        "data_hora": agora_iso,
-        "foto_url": foto_rel_path,
-        "camera_id": "CAM-01 · Portaria",
-    }
-
-    # 5. Notifica o frontend Next.js via Server-Sent Events (SSE)
-    notificar_clientes_sse({
-        "tipo": "novo_acesso",
-        "dados": {
-            "id": log_id,
-            "data_hora": agora_iso,
-            "usuario_nome": resultado.get("user"),
-            "status": resultado.get("status"),
-            "confianca": resultado.get("confidence", 0.0),
-            "distancia_lbph": resultado.get("distance_lbph"),
-            "foto_path": foto_rel_path,
-        },
-    })
-
-    logger.info("Reconhecimento concluído: %s -> %s", resultado.get("user"), resultado.get("status"))
-
-    # Retorna JSON limpo (sem matrizes do OpenCV)
+    logger.info("Reconhecimento (POST): %s -> %s", resultado.get("user"), resultado.get("status"))
     resposta = {k: v for k, v in resultado.items() if k not in ("image_bgr", "face_crop", "box")}
     return jsonify(resposta), 200
 
 
 @app.route("/saude", methods=["GET"])
 def saude():
-    """Endpoint leve de verificação de disponibilidade."""
-    return jsonify({"status": "ok", "modelo_carregado": bool(pipeline.labels)}), 200
+    return jsonify({"status": "ok", "modelo_carregado": pipeline.modelo_carregado}), 200
 
 
 # --------------------------------------------------------------------------
 # API REST PARA O FRONTEND NEXT.JS
 # --------------------------------------------------------------------------
+def _int_arg(nome, padrao):
+    try:
+        return int(request.args.get(nome, padrao))
+    except (TypeError, ValueError):
+        return padrao
+
+
 @app.route("/api/status", methods=["GET"])
 def api_status():
-    """Retorna o estado global do sistema para a barra de cabeçalho do Next.js."""
     return jsonify({
         "status": "online",
-        "modelo_carregado": bool(pipeline.labels),
+        "modelo_carregado": pipeline.modelo_carregado,
         "total_identidades": len(pipeline.labels),
         "limiar_lbph": LBPH_CONFIDENCE_THRESHOLD,
-        "camera_id": "CAM-01 · Portaria",
+        "camera_id": CAMERA_ID,
         "ultimo_reconhecimento": ultimo_reconhecimento,
     }), 200
 
 
 @app.route("/api/eventos", methods=["GET"])
 def api_eventos():
-    """
-    Endpoint Server-Sent Events (SSE). Permite que o Next.js receba notificações
-    automáticas em tempo real a cada novo acesso detectado pela câmera.
-    """
+    """Server-Sent Events: notificações em tempo real para o Next.js."""
     def gerador():
         q = queue.Queue(maxsize=30)
         eventos_clientes.append(q)
         try:
-            # Envia estado inicial ao conectar
             yield f"data: {json.dumps({'tipo': 'init', 'dados': ultimo_reconhecimento})}\n\n"
             while True:
                 try:
                     evento = q.get(timeout=25)
                     yield f"data: {json.dumps(evento)}\n\n"
                 except queue.Empty:
-                    # Ping periódico para manter a conexão HTTP ativa
                     yield ": ping\n\n"
         except GeneratorExit:
             pass
@@ -579,68 +881,48 @@ def api_eventos():
 
 @app.route("/api/logs", methods=["GET"])
 def api_logs():
-    """Retorna o histórico de acessos com filtros opcionais."""
-    usuario_nome = request.args.get("usuario")
-    status = request.args.get("status")
-    data_inicio = request.args.get("data_inicio")
-    data_fim = request.args.get("data_fim")
-    limite = int(request.args.get("limite", 100))
-
     logs = banco_dados.consultar_logs(
-        usuario_nome=usuario_nome,
-        status=status,
-        data_inicio=data_inicio,
-        data_fim=data_fim,
-        limite=limite,
+        usuario_nome=request.args.get("usuario"),
+        status=request.args.get("status"),
+        data_inicio=request.args.get("data_inicio"),
+        data_fim=request.args.get("data_fim"),
+        limite=_int_arg("limite", 100),
     )
     return jsonify(logs), 200
 
 
 @app.route("/api/logs/recentes", methods=["GET"])
 def api_logs_recentes():
-    """Retorna os últimos acessos para a lista 'Registro de entradas' da tela Ao vivo."""
-    limite = int(request.args.get("limite", 15))
-    logs = banco_dados.consultar_logs(limite=limite)
-    return jsonify(logs), 200
+    return jsonify(banco_dados.consultar_logs(limite=_int_arg("limite", 15))), 200
 
 
 @app.route("/api/logs/excecoes", methods=["GET"])
 def api_logs_excecoes():
-    """Retorna apenas as exceções (negados, revogados e desconhecidos) para a tela Histórico."""
-    limite = int(request.args.get("limite", 15))
-    excecoes = banco_dados.listar_excecoes(limite=limite)
-    return jsonify(excecoes), 200
+    return jsonify(banco_dados.listar_excecoes(limite=_int_arg("limite", 15))), 200
 
 
 @app.route("/api/usuarios", methods=["GET"])
 def api_usuarios():
-    """Retorna a lista de pessoas cadastradas com métricas para a tela Pessoas."""
     usuarios = banco_dados.listar_usuarios()
-
-    # Adiciona a contagem de fotos do dataset para cada usuário
     for u in usuarios:
-        nome_pasta = u["nome"].strip().lower().replace(" ", "_")
-        pasta = os.path.join(DATASET_DIR, nome_pasta)
+        pasta = os.path.join(DATASET_DIR, nome_para_pasta(u["nome"]))
         if os.path.isdir(pasta):
-            fotos = [f for f in os.listdir(pasta) if f.lower().endswith((".jpg", ".png", ".jpeg"))]
-            u["total_fotos"] = len(fotos)
+            u["total_fotos"] = len([f for f in os.listdir(pasta)
+                                    if f.lower().endswith((".jpg", ".jpeg", ".png"))])
         else:
             u["total_fotos"] = 0
-
     return jsonify(usuarios), 200
 
 
 @app.route("/api/usuarios/<int:usuario_id>/status", methods=["PATCH"])
 def api_atualizar_status_usuario(usuario_id: int):
-    """Altera o status de uma pessoa entre 'ativo' e 'revogado'."""
     dados = request.get_json(silent=True) or {}
     novo_status = dados.get("status")
-
     if novo_status not in ("ativo", "revogado"):
         return jsonify({"erro": "Status inválido. Use 'ativo' ou 'revogado'."}), 400
-
     try:
         banco_dados.atualizar_status_usuario(usuario_id, novo_status)
+        _cache_status.pop(usuario_id, None)  # vale imediatamente
         return jsonify({"sucesso": True, "usuario_id": usuario_id, "novo_status": novo_status}), 200
     except Exception as e:
         return jsonify({"erro": str(e)}), 500
@@ -648,269 +930,260 @@ def api_atualizar_status_usuario(usuario_id: int):
 
 @app.route("/api/capturas-desconhecidas", methods=["GET"])
 def api_capturas_desconhecidas():
-    """Retorna capturas de faces não identificadas para o bloco 'Capturas sem cadastro'."""
-    capturas = banco_dados.listar_capturas_desconhecidas(apenas_pendentes=True)
-    return jsonify(capturas), 200
+    return jsonify(banco_dados.listar_capturas_desconhecidas(apenas_pendentes=True)), 200
 
 
 @app.route("/api/vincular-captura", methods=["POST"])
 def api_vincular_captura():
-    """
-    Vincula uma captura sem cadastro (#12) a uma pessoa (existente ou nova),
-    copiando a imagem para a pasta do dataset correspondente e agendando retreino.
-    """
+    """Vincula uma captura sem cadastro a uma pessoa e dispara o retreino."""
     dados = request.get_json(silent=True) or {}
-    captura_id = dados.get("captura_id")
     nome_pessoa = (dados.get("nome_pessoa") or "").strip()
+    try:
+        captura_id = int(dados.get("captura_id"))
+    except (TypeError, ValueError):
+        captura_id = None
 
-    if not captura_id or not nome_pessoa:
+    if captura_id is None or not nome_pessoa:
         return jsonify({"erro": "Campos 'captura_id' e 'nome_pessoa' são obrigatórios."}), 400
 
-    # Busca a captura no banco
-    capturas = banco_dados.listar_capturas_desconhecidas(apenas_pendentes=False, limite=500)
-    captura_encontrada = next((c for c in capturas if c["id"] == int(captura_id)), None)
+    pasta = nome_para_pasta(nome_pessoa)
+    if not pasta:
+        return jsonify({"erro": "Nome de pessoa inválido."}), 400
 
-    if not captura_encontrada:
+    capturas = banco_dados.listar_capturas_desconhecidas(apenas_pendentes=False, limite=500)
+    captura = next((c for c in capturas if c["id"] == captura_id), None)
+    if not captura:
         return jsonify({"erro": "Captura não encontrada."}), 404
 
-    # Pasta de destino no dataset
-    nome_pasta = nome_pessoa.lower().replace(" ", "_")
-    nome_pasta = "".join(c for c in nome_pasta if c.isalnum() or c == "_")
-    pasta_destino = os.path.join(DATASET_DIR, nome_pasta)
+    pasta_destino = os.path.join(DATASET_DIR, pasta)
     os.makedirs(pasta_destino, exist_ok=True)
 
-    # Copia o arquivo da captura para o dataset
-    caminho_rel = captura_encontrada["caminho_foto"].lstrip("/")
-    caminho_origem = os.path.join(BASE_DIR, caminho_rel.replace("/", os.sep))
-
+    caminho_origem = os.path.join(BASE_DIR, captura["caminho_foto"].lstrip("/").replace("/", os.sep))
+    foto_copiada = False
     if os.path.isfile(caminho_origem):
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        novo_arquivo = f"vinculado_{captura_id}_{timestamp}.jpg"
+        novo_arquivo = f"vinculado_{captura_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
         shutil.copy2(caminho_origem, os.path.join(pasta_destino, novo_arquivo))
+        foto_copiada = True
+    else:
+        logger.warning("Arquivo da captura #%d não encontrado: %s", captura_id, caminho_origem)
 
-    # Marca como resolvida no banco
-    banco_dados.resolver_captura_desconhecida(captura_id, usuario_id=0)
+    usuario_id = obter_ou_criar_id(pasta)  # ID real e estável (antes era sempre 0)
+    banco_dados.resolver_captura_desconhecida(captura_id, usuario_id=usuario_id)
 
-    # Dispara o retreinamento do modelo em segundo plano
     threading.Thread(target=treinar_modelo, daemon=True).start()
 
-    return jsonify({
-        "sucesso": True,
-        "mensagem": f"Captura #{captura_id} vinculada a '{nome_pessoa}'. Retreinamento iniciado!",
-    }), 200
+    msg = f"Captura #{captura_id} vinculada a '{nome_pessoa}'. Retreinamento iniciado!"
+    if not foto_copiada:
+        msg += " (Aviso: arquivo da foto não encontrado; nada foi adicionado ao dataset.)"
+    return jsonify({"sucesso": True, "foto_copiada": foto_copiada, "mensagem": msg}), 200
 
 
 @app.route("/api/treinar", methods=["POST"])
 def api_treinar():
-    """Dispara o treinamento do classificador LBPH em segundo plano a partir da web."""
+    if _treino_lock.locked():
+        return jsonify({"sucesso": False, "mensagem": "Já existe um treinamento em andamento."}), 409
     threading.Thread(target=treinar_modelo, daemon=True).start()
     return jsonify({"sucesso": True, "mensagem": "Treinamento do modelo LBPH iniciado."}), 200
 
 
 @app.route("/api/estatisticas", methods=["GET"])
 def api_estatisticas():
-    """Retorna os dados numéricos para os 3 cards do topo da tela Histórico."""
-    stats = banco_dados.obter_estatisticas_historico()
-    return jsonify(stats), 200
+    return jsonify(banco_dados.obter_estatisticas_historico()), 200
 
 
 @app.route("/api/camera/ultimo-frame", methods=["GET"])
 def api_ultimo_frame():
-    """Retorna a última imagem processada pela câmera com bounding box."""
-    caminho_frame = os.path.join(STATIC_DIR, "ultimo_frame.jpg")
-    if os.path.isfile(caminho_frame):
+    if os.path.isfile(os.path.join(STATIC_DIR, "ultimo_frame.jpg")):
         return send_from_directory(STATIC_DIR, "ultimo_frame.jpg")
-    # Imagem padrão caso ainda não haja capturas
-    return send_from_directory(STATIC_DIR, "placeholder.jpg") if os.path.isfile(
-        os.path.join(STATIC_DIR, "placeholder.jpg")
-    ) else ("", 204)
+    if os.path.isfile(os.path.join(STATIC_DIR, "placeholder.jpg")):
+        return send_from_directory(STATIC_DIR, "placeholder.jpg")
+    return "", 204
+
+
+@app.route("/api/camera/stream", methods=["GET"])
+def api_camera_stream():
+    """MJPEG (multipart/x-mixed-replace) na taxa real da câmera, cada frame uma única vez."""
+    def gerar():
+        ultimo_id = 0
+        while True:
+            novo_id, frame_bytes = stream_worker.obter_novo_frame(ultimo_id)
+            if frame_bytes and novo_id != ultimo_id:
+                ultimo_id = novo_id
+                yield (
+                    b"--frame\r\n"
+                    b"Content-Type: image/jpeg\r\n"
+                    b"Content-Length: " + str(len(frame_bytes)).encode("ascii") + b"\r\n\r\n"
+                    + frame_bytes + b"\r\n"
+                )
+            elif not stream_worker.running or not stream_worker.connected:
+                time.sleep(0.1)
+
+    response = Response(gerar(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    return response
 
 
 @app.route("/api/simular-leitura", methods=["POST"])
 def api_simular_leitura():
-    """
-    Permite simular uma tentativa de acesso pela interface web.
-    Recurso essencial para testar e demonstrar o sistema perante a banca do TCC
-    sem depender da câmera física ou da rede Wi-Fi do local da apresentação.
-    """
-    dados = request.get_json(silent=True) or {}
-    tipo = dados.get("tipo", "autorizado")  # autorizado, negado, revogado, desconhecido
-    nome = dados.get("nome", "Marina Costa")
-
-    agora = datetime.now().isoformat(timespec="seconds")
+    """Simula uma tentativa de acesso (demonstração para a banca sem a câmera)."""
     global ultimo_reconhecimento
+    dados = request.get_json(silent=True) or {}
+    tipo = dados.get("tipo", "autorizado")
+    nome = dados.get("nome", "Marina Costa")
+    agora = datetime.now().isoformat(timespec="seconds")
 
     if tipo == "autorizado":
-        confianca = 0.96
-        distancia = 38.4
-        status = "authorized"
-        usuario_nome = nome
-        usuario_id = 1
+        confianca, distancia, status = 0.96, 38.4, "authorized"
+        usuario_nome, usuario_id = nome, 1
     elif tipo == "revogado":
-        confianca = 0.94
-        distancia = 42.1
-        status = "revoked"
+        confianca, distancia, status = 0.94, 42.1, "revoked"
         usuario_nome = nome if nome != "Marina Costa" else "Sérgio Baptista"
         usuario_id = 2
-    else:  # negado / desconhecido
-        confianca = 0.0
-        distancia = 88.7
-        status = "denied"
-        # Cria uma captura desconhecida simulada
+    else:
+        confianca, distancia, status = 0.0, 88.7, "denied"
         captura_id = banco_dados.salvar_captura_desconhecida("/static/desconhecidos/simulacao.jpg")
-        usuario_nome = f"Desconhecido #{captura_id}"
-        usuario_id = None
+        usuario_nome, usuario_id = f"Desconhecido #{captura_id}", None
 
     log_id = banco_dados.registrar_log(
-        usuario_id=usuario_id,
-        usuario_nome=usuario_nome,
-        status=status,
-        confianca=confianca,
-        distancia_lbph=distancia,
+        usuario_id=usuario_id, usuario_nome=usuario_nome, status=status,
+        confianca=confianca, distancia_lbph=distancia,
     )
 
     ultimo_reconhecimento = {
-        "status": status,
-        "user": usuario_nome,
-        "user_id": usuario_id,
-        "confidence": confianca,
-        "distance_lbph": distancia,
-        "data_hora": agora,
-        "foto_url": None,
-        "camera_id": "CAM-01 · Portaria",
+        "status": status, "user": usuario_nome, "user_id": usuario_id,
+        "confidence": confianca, "distance_lbph": distancia, "data_hora": agora,
+        "foto_url": None, "camera_id": CAMERA_ID,
     }
-
     notificar_clientes_sse({
         "tipo": "novo_acesso",
         "dados": {
-            "id": log_id,
-            "data_hora": agora,
-            "usuario_nome": usuario_nome,
-            "status": status,
-            "confianca": confianca,
-            "distancia_lbph": distancia,
+            "id": log_id, "data_hora": agora, "usuario_nome": usuario_nome,
+            "status": status, "confianca": confianca, "distancia_lbph": distancia,
             "foto_path": None,
         },
     })
-
     return jsonify({"sucesso": True, "simulacao": ultimo_reconhecimento}), 200
 
 
 # --------------------------------------------------------------------------
-# TREINAMENTO DO MODELO (a partir de ./dataset/<id_pessoa>/*.jpg)
+# TREINAMENTO DO MODELO (./dataset/<nome_pessoa>/*.jpg)
 # --------------------------------------------------------------------------
+_treino_lock = threading.Lock()
+
+
 def treinar_modelo():
-    """
-    Treina o modelo LBPH com base nas imagens em ./dataset/<nome_pessoa>/*.jpg.
-    Atualiza modelo_lbph.yml, labels.json, sincroniza o banco e recarrega o pipeline.
-    """
+    """Impede dois treinamentos simultâneos."""
+    if not _treino_lock.acquire(blocking=False):
+        logger.warning("Treinamento já em andamento; pedido ignorado.")
+        return False
+    try:
+        return _treinar_modelo_interno()
+    except Exception as e:
+        logger.error("Erro no treinamento: %s", e, exc_info=True)
+        return False
+    finally:
+        _treino_lock.release()
+
+
+def _treinar_modelo_interno():
     if not os.path.isdir(DATASET_DIR):
         logger.error("Diretório de dataset não encontrado: %s", DATASET_DIR)
         return False
 
-    face_cascade = cv2.CascadeClassifier(HAAR_CASCADE_PATH)
+    cascade = cv2.CascadeClassifier(HAAR_CASCADE_PATH)  # instância própria (thread-safe)
     recognizer = cv2.face.LBPHFaceRecognizer_create()
 
-    MINIMO_FOTOS_RECOMENDADO = 15
-
-    faces_treino = []
-    ids_treino = []
-    labels = {}
-    resumo_por_pessoa = []
-    next_id = 0
-
-    pastas = sorted(os.listdir(DATASET_DIR))
+    pastas = sorted(d for d in os.listdir(DATASET_DIR) if os.path.isdir(os.path.join(DATASET_DIR, d)))
     if not pastas:
         logger.warning("Nenhuma pasta de usuário encontrada em %s", DATASET_DIR)
         return False
 
-    for pessoa in pastas:
-        pessoa_dir = os.path.join(DATASET_DIR, pessoa)
-        if not os.path.isdir(pessoa_dir):
-            continue
+    faces_treino, ids_treino, labels, resumo = [], [], {}, []
 
-        # Nome limpo para exibição
-        nome_exibicao = pessoa.replace("_", " ").title()
-        labels[next_id] = nome_exibicao
-        logger.info("Processando imagens de '%s' (id=%d)...", nome_exibicao, next_id)
-
+    for pasta in pastas:
+        pessoa_dir = os.path.join(DATASET_DIR, pasta)
+        pid = obter_ou_criar_id(pasta)
+        nome = pasta_para_nome(pasta)
         arquivos = [f for f in os.listdir(pessoa_dir) if f.lower().endswith((".jpg", ".jpeg", ".png"))]
-        total_fotos = len(arquivos)
-        fotos_aproveitadas = 0
+        aproveitadas = 0
 
         for arquivo in arquivos:
-            caminho = os.path.join(pessoa_dir, arquivo)
-            img = cv2.imread(caminho)
+            img = cv2.imread(os.path.join(pessoa_dir, arquivo))
             if img is None:
                 continue
+            img = ajustar_escala_treino(img)
+            gray = preprocessar(img)
+            box = detectar_face_principal(cascade, gray)
+            e_recorte = max(gray.shape[:2]) <= 300  # provável recorte salvo pelo próprio sistema
 
-            gray = FaceRecognitionPipeline.preprocess(img)
-            faces = face_cascade.detectMultiScale(
-                gray, scaleFactor=1.1, minNeighbors=6, minSize=(80, 80)
-            )
+            if box is None:
+                if not e_recorte:
+                    continue
+                box = face_de_recorte_salvo(gray)
+            elif box[2] < TAMANHO_MIN_FACE * 0.8 and not e_recorte:
+                continue  # rosto pequeno demais em foto inteira
 
-            if len(faces) == 0:
-                continue
+            faces_treino.append(normalizar_face(gray, box))
+            ids_treino.append(pid)
+            aproveitadas += 1
 
-            faces_ordenadas = sorted(faces, key=lambda f: f[2] * f[3], reverse=True)
-            roi = FaceRecognitionPipeline.crop_and_normalize(gray, faces_ordenadas[0])
-            faces_treino.append(roi)
-            ids_treino.append(next_id)
-            fotos_aproveitadas += 1
-
-        resumo_por_pessoa.append((nome_exibicao, total_fotos, fotos_aproveitadas))
-        next_id += 1
+        if aproveitadas > 0:
+            labels[pid] = nome
+        resumo.append((nome, len(arquivos), aproveitadas))
 
     if not faces_treino:
         logger.warning("Nenhuma face válida encontrada no dataset para treinamento.")
         return False
 
-    recognizer.train(faces_treino, np.array(ids_treino))
-    recognizer.write(MODEL_PATH)
+    recognizer.train(faces_treino, np.array(ids_treino, dtype=np.int32))
 
-    with open(LABELS_PATH, "w", encoding="utf-8") as f:
-        json.dump(labels, f, ensure_ascii=False, indent=2)
+    # Grava em arquivos temporários e substitui (nunca deixa modelo pela metade em disco)
+    tmp_modelo = os.path.join(BASE_DIR, "modelo_lbph.tmp.yml")
+    tmp_labels = os.path.join(BASE_DIR, "labels.tmp.json")
+    recognizer.write(tmp_modelo)
+    with open(tmp_labels, "w", encoding="utf-8") as f:
+        json.dump({str(k): v for k, v in labels.items()}, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_modelo, MODEL_PATH)
+    os.replace(tmp_labels, LABELS_PATH)
 
-    # Sincroniza a tabela usuarios do banco de dados SQLite
     banco_dados.salvar_usuarios(labels)
-
-    # Recarrega o pipeline na memória do servidor sem precisar reiniciar o processo Flask
     pipeline._load_model()
 
-    logger.info("--- Treinamento Concluído com Sucesso ---")
-    for nome, total, aprov in resumo_por_pessoa:
-        logger.info("  %-25s %3d/%3d fotos aproveitadas", nome, aprov, total)
+    logger.info("--- Treinamento concluído ---")
+    for nome, total, aprov in resumo:
+        aviso = "  <-- poucas fotos!" if aprov < MINIMO_FOTOS_RECOMENDADO else ""
+        logger.info("  %-25s %3d/%3d fotos aproveitadas%s", nome, aprov, total, aviso)
 
     notificar_clientes_sse({
         "tipo": "treinamento_concluido",
         "dados": {"total_identidades": len(labels), "total_amostras": len(faces_treino)},
     })
-
     return True
 
 
+# --------------------------------------------------------------------------
+# CONTROLE DA CÂMERA
+# --------------------------------------------------------------------------
 @app.route("/api/camera/conectar", methods=["POST"])
 def api_camera_conectar():
-    """Inicia o consumo contínuo do stream do ESP32-CAM."""
     dados = request.get_json(silent=True) or {}
     url = dados.get("url")
     if not url:
         return jsonify({"erro": "Campo 'url' é obrigatório (ex: http://192.168.0.55)."}), 400
-
     stream_worker.conectar(url)
     return jsonify({"sucesso": True, "status": stream_worker.obter_status()}), 200
 
 
 @app.route("/api/camera/desconectar", methods=["POST"])
 def api_camera_desconectar():
-    """Encerra o consumo do stream do ESP32-CAM."""
     stream_worker.desconectar()
     return jsonify({"sucesso": True, "status": stream_worker.obter_status()}), 200
 
 
 @app.route("/api/camera/info", methods=["GET"])
 def api_camera_info():
-    """Retorna o estado da conexão e FPS com a câmera ESP32-CAM."""
     return jsonify(stream_worker.obter_status()), 200
 
 
@@ -921,7 +1194,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Servidor de reconhecimento facial")
     parser.add_argument("--train", action="store_true", help="Treina o modelo LBPH a partir do dataset")
     parser.add_argument("--serve", action="store_true", help="Sobe o servidor Flask")
-    parser.add_argument("--esp32-url", default=None, help="Conecta automaticamente ao stream do ESP32-CAM (ex: http://192.168.0.55)")
+    parser.add_argument("--esp32-url", default=None, help="Conecta ao stream do ESP32-CAM (ex: http://192.168.0.55)")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", default=5000, type=int)
     args = parser.parse_args()
@@ -930,10 +1203,9 @@ if __name__ == "__main__":
 
     if args.train:
         treinar_modelo()
-    elif args.serve or not args.train:
+    else:
         if args.esp32_url:
-            logger.info("Iniciando conexão automática com o ESP32-CAM em %s ...", args.esp32_url)
+            logger.info("Conectando automaticamente ao ESP32-CAM em %s ...", args.esp32_url)
             stream_worker.conectar(args.esp32_url)
-
-        logger.info("Iniciando Servidor Flask em http://%s:%d ...", args.host, args.port)
+        logger.info("Servidor Flask em http://%s:%d ...", args.host, args.port)
         app.run(host=args.host, port=args.port, debug=False, threaded=True)

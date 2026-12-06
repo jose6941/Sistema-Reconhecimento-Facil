@@ -278,6 +278,7 @@ static esp_err_t stream_handler(httpd_req_t *req) {
       log_e("Send frame failed");
       break;
     }
+    vTaskDelay(pdMS_TO_TICKS(1)); // Cede execucao para a pilha Wi-Fi sem limitar a taxa de FPS (30-60 FPS)
     int64_t fr_end = esp_timer_get_time();
 
     int64_t frame_time = fr_end - last_frame;
@@ -834,6 +835,8 @@ void startCameraServer() {
     httpd_register_uri_handler(camera_httpd, &greg_uri);
     httpd_register_uri_handler(camera_httpd, &pll_uri);
     httpd_register_uri_handler(camera_httpd, &win_uri);
+    // Registra /stream tambem no servidor principal (porta 80) para funcionar direto sem precisar de :81
+    httpd_register_uri_handler(camera_httpd, &stream_uri);
   }
 
   config.server_port += 1;

@@ -11,7 +11,7 @@ interface TabAoVivoProps {
 }
 
 export function TabAoVivo({ statusSistema, logs, onRefresh }: TabAoVivoProps) {
-  const [frameKey, setFrameKey] = useState(Date.now());
+  const [frameKey, setFrameKey] = useState<number | null>(null);
   const [imgErro, setImgErro] = useState(false);
 
   // Estados de Conexão do ESP32-CAM
@@ -21,7 +21,7 @@ export function TabAoVivo({ statusSistema, logs, onRefresh }: TabAoVivoProps) {
     fps: number;
   }>({ conectado: false, url: null, fps: 0 });
   const [modalConexao, setModalConexao] = useState(false);
-  const [urlEsp32, setUrlEsp32] = useState("http://192.168.0.55");
+  const [urlEsp32, setUrlEsp32] = useState("");
   const [conectando, setConectando] = useState(false);
 
   const ultimo = statusSistema?.ultimo_reconhecimento;
@@ -38,15 +38,17 @@ export function TabAoVivo({ statusSistema, logs, onRefresh }: TabAoVivoProps) {
   };
 
   useEffect(() => {
+    // Inicializa timestamp apenas no cliente (evita divergência de hidratação SSR)
+    setFrameKey(Date.now());
     atualizarStatusCamera();
     const timer = setInterval(() => {
       atualizarStatusCamera();
-      // Atualiza o frame automaticamente caso a câmera esteja conectada
-      setFrameKey(Date.now());
-    }, 500);
+      // Atualiza timestamp apenas se a câmera NÃO estiver em stream contínuo
+      setFrameKey((prev) => (cameraInfo.conectado ? prev : Date.now()));
+    }, 1000);
 
     return () => clearInterval(timer);
-  }, []);
+  }, [cameraInfo.conectado]);
 
   const handleConectarCamera = async () => {
     if (!urlEsp32.trim()) return;
@@ -171,11 +173,18 @@ export function TabAoVivo({ statusSistema, logs, onRefresh }: TabAoVivoProps) {
             <div className="relative aspect-[16/10] bg-neutral-200/60 dark:bg-neutral-950 rounded-lg overflow-hidden flex items-center justify-center border border-neutral-300/40 dark:border-neutral-800/80 shadow-inner">
               {!imgErro ? (
                 <img
-                  key={frameKey}
-                  src={`${API_BASE_URL}/api/camera/ultimo-frame?t=${frameKey}`}
+                  key={cameraInfo.conectado ? "stream-ativo" : `placeholder-${frameKey ?? 0}`}
+                  src={
+                    cameraInfo.conectado
+                      ? `${API_BASE_URL}/api/camera/stream`
+                      : frameKey
+                        ? `${API_BASE_URL}/api/camera/ultimo-frame?t=${frameKey}`
+                        : `${API_BASE_URL}/api/camera/ultimo-frame`
+                  }
                   alt="Feed da Câmera"
                   className="w-full h-full object-cover"
                   onError={() => setImgErro(true)}
+                  suppressHydrationWarning
                 />
               ) : (
                 <div className="flex flex-col items-center justify-center text-neutral-400 dark:text-neutral-500 gap-1.5">
@@ -194,7 +203,7 @@ export function TabAoVivo({ statusSistema, logs, onRefresh }: TabAoVivoProps) {
 
               {/* Overlay com timestamp no canto inferior do vídeo */}
               <div className="absolute bottom-2 right-2 bg-black/60 backdrop-blur-xs text-[10px] text-white/90 px-2 py-0.5 rounded font-mono">
-                {cameraInfo.conectado ? `ESP32-CAM · VGA · ${cameraInfo.fps} FPS` : "CAM-01 · ESP32-CAM"}
+                {cameraInfo.conectado ? `ESP32-CAM · ${cameraInfo.fps} FPS` : "CAM-01 · ESP32-CAM"}
               </div>
             </div>
           </div>

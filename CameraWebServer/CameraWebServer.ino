@@ -27,10 +27,21 @@
 #define CAM_XCLK_HZ 20000000
 
 // ===========================
-// Credenciais Wi-Fi
+// WiFi credentials
 // ===========================
-const char *ssid = "Victor";
-const char *password = "2116181101";
+// As credenciais vêm do arquivo secrets.h, gerado a partir do .env:
+//   cd CameraWebServer && python3 gerar_secrets.py
+// Sem o secrets.h, usa os placeholders abaixo (edite-os manualmente se
+// preferir).
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#define WIFI_SSID "**********"
+#define WIFI_PASSWORD "**********"
+#endif
+
+const char *ssid = WIFI_SSID;
+const char *password = WIFI_PASSWORD;
 
 void startCameraServer();
 void setupLedFlash();
